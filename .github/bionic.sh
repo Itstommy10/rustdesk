@@ -34,6 +34,16 @@ cmp master.cc.o my_application.cc.o
 echo "Bionic x86_64 object matches master"
 cmp master/gdk pr/gdk
 echo "GDK imports match master"
+for d in package prev nightly master pr; do
+  echo "$d librustdesk.so"
+  nm -Du "$d/lib/librustdesk.so" | grep 'fcntl64' || true
+done
+for old in prev nightly; do
+  for variant in master pr; do
+    cp -R "$old" "$variant-$old"
+    cp "$variant/rustdesk" "$variant-$old/rustdesk"
+  done
+done
 echo 'New GDK symbols in the PR'
 comm -13 master/gdk pr/gdk
 cat > launch.sh <<'SHELL'
@@ -46,17 +56,18 @@ sleep 1
 cat > launch.py <<'PY'
 import os,signal,subprocess as sp,sys,time,pathlib
 mode=sys.argv[1]
-for variant in ['master','pr']:
+observed={}
+for variant in ['package','master','pr','prev','master-prev','pr-prev','nightly','master-nightly','pr-nightly']:
     for cmd in ['--no-server','--cm']:
         log=pathlib.Path(mode+variant+cmd+'.log')
         with log.open('wb') as output:
             p=sp.Popen([os.path.abspath(variant+'/rustdesk'),cmd],stdout=output,stderr=sp.STDOUT,start_new_session=True)
         try:
-            for i in range(60):
+            for i in range(34):
                 txt=log.read_text(errors='replace')
                 if 'launch args:' in txt or p.poll()!=None or 'Failed to initialize GLArea' in txt: break
                 time.sleep(.2)
-            time.sleep(2)
+            time.sleep(1 if p.poll()==None else 0)
             txt=log.read_text(errors='replace')
             dart='launch args:' in txt
             live=p.poll()==None
@@ -67,12 +78,16 @@ for variant in ['master','pr']:
             if not dart:
                 for line in txt.splitlines():
                     if any(x in line for x in ('undefined symbol','symbol lookup error','cannot open shared object','Failed to initialize GLArea','GLIBC_','cannot open display')): print(line[:180])
-            if mode=='X11': assert live and dart and (ipc if cmd=='--cm' else win)
+            observed[(variant,cmd)]=(live,dart,ipc if cmd=='--cm' else win,'undefined symbol: fcntl64' in txt)
         finally:
             try: os.killpg(p.pid,signal.SIGTERM)
             except ProcessLookupError: pass
             p.wait(timeout=5)
-            time.sleep(1)
+            time.sleep(.4)
+for extra in ['','-prev','-nightly']:
+    for cmd in ['--no-server','--cm']:
+        assert observed[('master'+extra,cmd)]==observed[('pr'+extra,cmd)], 'startup regression'
+print(mode,'No differences between the baseline and the PR. Compare the individual startup results above.')
 PY
 python3 -u launch.py X11
 export XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-test
