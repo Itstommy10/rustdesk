@@ -1,0 +1,50 @@
+name: Ubuntu 18.04 GTK launch comparison
+on:
+  push:
+    branches: ['test/17574-bionic-36bc00b']
+permissions:
+  contents: read
+jobs:
+  bionic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.24.5'
+      - name: Fetch matching release libraries and C headers
+        run: |
+          mkdir "$RUNNER_TEMP/test"
+          t="$RUNNER_TEMP/test"
+          curl -fsSL --retry 3 https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb -o "$RUNNER_TEMP/rd.deb"
+          echo "351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f  $RUNNER_TEMP/rd.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/rd.deb" "$RUNNER_TEMP/pkg"
+          cp -a "$RUNNER_TEMP/pkg/usr/share/rustdesk" "$t/package"
+          git show ef2179ea044f90a36126b4b73949512cb20ff801:flutter/linux/my_application.cc > "$t/master.cc"
+          cp .github/bionic.sh "$t/"
+          flutter precache --linux
+          (cd flutter && flutter pub get --enforce-lockfile)
+          cp -R "$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64-release/flutter_linux" "$t/"
+          cd flutter/linux
+          cp *.cc *.h "$t/"
+          mkdir "$t/flutter"
+          cp flutter/generated_plugin_registrant.{cc,h} "$t/flutter/"
+          for d in flutter/ephemeral/.plugin_symlinks/*/linux/include; do cp -RL "$d"/* "$t/"; done
+      - name: Build Bionic runtime and compiler image
+        run: |
+          docker build -t bionic-gtk - <<'EOF'
+          FROM ubuntu:18.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get -o Acquire::Retries=3 update -qq && apt-get install -y --no-install-recommends build-essential pkg-config libgtk-3-dev libepoxy-dev libxdo3 libayatana-appindicator3-1 libva-drm2 libva-x11-2 libvdpau1 libva2 libxcb-randr0 libxcb-shape0 libxcb-xfixes0 libgstreamer-plugins-base1.0-0 libasound2 libpulse0 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libwayland-dev wayland-protocols fonts-dejavu-core xvfb x11-utils x11-apps xauth openbox dbus-x11 weston python3
+          RUN useradd -m desktop
+          USER desktop
+          WORKDIR /home/desktop
+          EOF
+      - name: Compile and launch baseline and PR with GTK from Ubuntu 18.04
+        run: |
+          chmod -R a+rX "$RUNNER_TEMP/test"
+          docker run --rm --network none -v "$RUNNER_TEMP/test:/input:ro" bionic-gtk bash /input/bionic.sh
