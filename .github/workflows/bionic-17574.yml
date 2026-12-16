@@ -23,7 +23,9 @@ jobs:
           curl -fsSL --retry 3 https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb -o "$RUNNER_TEMP/rd.deb"
           echo "351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f  $RUNNER_TEMP/rd.deb" | sha256sum -c -
           dpkg-deb -x "$RUNNER_TEMP/rd.deb" "$RUNNER_TEMP/pkg"
-          cp -a "$RUNNER_TEMP/pkg/usr/share/rustdesk" "$t/package"
+          pkg="$(dirname "$(find "$RUNNER_TEMP/pkg" -name libflutter_linux_gtk.so -print -quit)")/.."
+          mkdir "$t/package"
+          cp -a "$pkg/data" "$pkg/lib" "$t/package/"
           git show ef2179ea044f90a36126b4b73949512cb20ff801:flutter/linux/my_application.cc > "$t/master.cc"
           cp .github/bionic.sh "$t/"
           flutter precache --linux
@@ -33,13 +35,19 @@ jobs:
           cp *.cc *.h "$t/"
           mkdir "$t/flutter"
           cp flutter/generated_plugin_registrant.{cc,h} "$t/flutter/"
-          for d in flutter/ephemeral/.plugin_symlinks/*/linux/include; do cp -RL "$d"/* "$t/"; done
+          for d in flutter/ephemeral/.plugin_symlinks/*/linux/include; do cp -RL "$d/." "$t/"; done
+          (cd "$t" && find . -name '*.h' -o -name generated_plugin_registrant.cc | tar czf "$RUNNER_TEMP/gtk-sdk.tgz" -T -)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: gtk-headers
+          path: ${{ runner.temp }}/gtk-sdk.tgz
+          retention-days: 1
       - name: Build Bionic runtime and compiler image
         run: |
           docker build -t bionic-gtk - <<'EOF'
           FROM ubuntu:18.04
           ENV DEBIAN_FRONTEND=noninteractive
-          RUN apt-get -o Acquire::Retries=3 update -qq && apt-get install -y --no-install-recommends build-essential pkg-config libgtk-3-dev libepoxy-dev libxdo3 libayatana-appindicator3-1 libva-drm2 libva-x11-2 libvdpau1 libva2 libxcb-randr0 libxcb-shape0 libxcb-xfixes0 libgstreamer-plugins-base1.0-0 libasound2 libpulse0 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libwayland-dev wayland-protocols fonts-dejavu-core xvfb x11-utils x11-apps xauth openbox dbus-x11 weston python3
+          RUN apt-get -o Acquire::Retries=3 update -qq && apt-get install -y --no-install-recommends build-essential pkg-config libgtk-3-dev libepoxy-dev libxdo3 libayatana-appindicator3-1 libva-drm2 libva-x11-2 libvdpau1 libva2 libxcb-randr0 libxcb-shape0 libxcb-xfixes0 libgstreamer-plugins-base1.0-0 libasound2 libpulse0 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libwayland-dev wayland-protocols fonts-dejavu-core xvfb x11-utils x11-apps xauth openbox dbus-x11 weston python3 procps libxkbcommon-x11-0 libsecret-1-0 libxtst6
           RUN useradd -m desktop
           USER desktop
           WORKDIR /home/desktop
@@ -48,3 +56,51 @@ jobs:
         run: |
           chmod -R a+rX "$RUNNER_TEMP/test"
           docker run --rm --network none -v "$RUNNER_TEMP/test:/input:ro" bionic-gtk bash /input/bionic.sh
+  arm64:
+    needs: bionic
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 12
+      - name: Install desktop test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libgtk-3-dev libepoxy-dev libxdo3 libayatana-appindicator3-1 libva-drm2 libva-x11-2 libvdpau1 libva2 libxcb-randr0 libxcb-shape0 libxcb-xfixes0 libgstreamer-plugins-base1.0-0 libasound2t64 libpulse0 sway xwayland grim wayland-protocols dbus-x11 libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libwayland-dev protobuf-compiler python3-protobuf python3-pil x11-utils fonts-dejavu-core
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: gtk-headers
+          path: ${{ runner.temp }}
+      - name: Install release headers
+        run: |
+          tar xzf "$RUNNER_TEMP/gtk-sdk.tgz" -C flutter/linux
+          git diff --exit-code e3999aa332e8aec934470f340ddf567935167815 -- flutter/linux/my_application.cc
+          uname -m
+          pkg-config --modversion gtk+-3.0
+      - name: Build both GTK runners against identical RustDesk 1.5.5 libraries
+        run: bash .github/wayland-test/build.sh
+      - name: Compare window rendering and direct connections
+        run: |
+          # Headless runners have no desktop login, so the server waits for the greeter.
+          sudo systemd-run --quiet --unit=rd-wayland-seat -p User="$(id -un)" -p PAMName=login -E XDG_SESSION_TYPE=wayland -E XDG_SESSION_CLASS=user -- /bin/sleep 600
+          sleep 2
+          loginctl list-sessions --no-legend | awk '{print $1}' | while read sid; do loginctl show-session "$sid" -p State -p Type; done
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 XDG_SESSION_TYPE=wayland
+          dbus-run-session -- bash .github/wayland-test/run.sh
+      - name: Encrypt screenshots and diagnostics
+        if: always()
+        run: |
+          if [ -d evidence ]; then
+            tar czf - evidence | openssl cms -binary -encrypt -aes-256-cbc -outform DER -out "${RUNNER_TEMP}/evidence.cms" .github/wayland-test/public.crt
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: encrypted-evidence
+          path: ${{ runner.temp }}/evidence.cms
+          retention-days: 1
+          if-no-files-found: ignore

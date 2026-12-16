@@ -24,6 +24,16 @@ for variant in master pr; do
   if ldd "$variant/rustdesk" "$variant/lib/librustdesk.so" |grep 'not found'; then exit 1; fi
   nm -Du "$variant/rustdesk" | awk '{print $2}' | grep '^gdk_' | sort > "$variant/gdk"
 done
+for f in master.cc my_application.cc; do
+  g++ -std=c++14 -I. -DHAS_KEYBOARD_SHORTCUTS_INHIBIT '-DAPPLICATION_ID="com.carriez.flutter_hbb"' -E -P $(pkg-config --cflags gtk+-3.0 wayland-client) -x c++ - < "$f" | sed '/^$/d' > "$f.i"
+  g++ -O2 -std=c++14 -x c++-cpp-output -c - < "$f.i" -o "$f.o"
+done
+cmp master.cc.i my_application.cc.i
+echo "Bionic x86_64 preprocessed runner matches master"
+cmp master.cc.o my_application.cc.o
+echo "Bionic x86_64 object matches master"
+cmp master/gdk pr/gdk
+echo "GDK imports match master"
 echo 'New GDK symbols in the PR'
 comm -13 master/gdk pr/gdk
 cat > launch.sh <<'SHELL'
